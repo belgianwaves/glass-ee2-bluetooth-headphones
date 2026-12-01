@@ -15,7 +15,6 @@ import os
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -25,7 +24,9 @@ TEMPLATE_DIR = REPO_ROOT / "magisk-template"
 DEFAULT_OUT = REPO_ROOT / "dist" / "glass_ee2_a2dp_sink_magisk.zip"
 
 STOCK_SHA256_OPM1_221111_001 = "e1258d8466403ff8235160e57498e340fac4ae0e693927a23a3b78bc67b13f7f"
-PATCHED_SHA256_OPM1_221111_001 = "609f4b7f545982258da909544a84cdc874c1cfb6c689ee7fb322f9ac3e491c61"
+LEGACY_V14_SHA256_OPM1_221111_001 = "609f4b7f545982258da909544a84cdc874c1cfb6c689ee7fb322f9ac3e491c61"
+LEGACY_V15_SHA256_OPM1_221111_001 = "5850da7f0cf331ffafd34da98f87e2194c8e75aa06a49e241ab662e49ee2488b"
+PATCHED_SHA256_OPM1_221111_001 = "e14bdcca3dfe3a033e6a6673b231481c3809b012f0b0c0deb474f9692e4fcd71"
 
 # Exact patches for Glass EE2 OPM1.221111.001 /system/lib64/hw/bluetooth.default.so:
 # 1. bta_av_api_register (va 0x40b10, file off 0x2fb10):
@@ -40,9 +41,24 @@ PATCHED_SHA256_OPM1_221111_001 = "609f4b7f545982258da909544a84cdc874c1cfb6c689ee
 # 4. bta_av_dereg_comp (va 0x3eb64, file off 0x2db64):
 #      mov w0, #0x110a                 ->   mov w0, #0x110b
 #    Removes 0x110B from EIR on Bluetooth teardown.
-# 5. bta_dm_cfg.dev_class / BTA_DM_COD (va 0x27f74c, file off 0x26e74c):
+# 5. btif_av_state_idle_handler BTA_AV_RC_OPEN_EVT (va 0x948fc, file off 0x838fc):
+#      bl alarm_set_on_mloop (av_open_on_rc_timer, 2s) -> nop
+#    Stops Fluoride from initiating an unsolicited outgoing BTA_AvOpen 2s after AVRCP opens —
+#    preventing both background speaker hijacking (when an ACL/AVRCP link comes up while the
+#    phone plays to another BT speaker) and 2s AVDTP L2CAP signaling collisions on incoming connects.
+# 6. bta_dm_cfg.dev_class / BTA_DM_COD (va 0x27f74c, file off 0x26e74c):
 #      5a 02 0c (Phone / Smartphone)   ->   24 04 18 (Audio|Rendering, Audio/Video, Headphones)
 #    Required so iOS Settings -> Bluetooth displays Glass EE2 as pairable headphones.
+# 7. bta_dm_cfg.link_super_tout + avoid_scatter (va 0x27f754, file off 0x26e754):
+#      40 1f 01 (5.00s LSTO, avoid_scatter=TRUE) -> 00 7d 00 (20.00s LSTO, avoid_scatter=FALSE)
+#    Prevents 5-second Link Supervision Timeouts and forced scatternet role switches when idle.
+# 8. bta_dm_rm_cfg BTA_ID_JV + BTA_ID_AV role preferences (va 0x27f767..0x27f76c, file off 0x26e767..0x26e76c):
+#      17 ff 01 / 12 ff 01 (BTA_MASTER_ROLE_PREF) -> 17 ff 00 / 12 ff 00 (BTA_ANY_ROLE)
+#    Stops Glass EE2 from stealing Master piconet role from the paired phone on RFCOMM or A2DP connect.
+# 9. bta_dm_pm_spec[4] (BTA_ID_AV), spec[5] (BTA_ID_JV), and spec[12] (BTA_ID_AVK) idle power policy:
+#      Disables Sniff Subrating (ssr -> 0) and changes Slave-initiated Sniff timers (500ms / 1.28s / 30s)
+#      to BTA_DM_PM_NO_ACTION (01 00 00 00) while preserving allow_mask so the phone Master governs Sniff
+#      cleanly without dropping idle headphone links.
 PATCHES = [
     (
         "bta_av_api_register UUID gate (0x2fb10)",
@@ -69,10 +85,70 @@ PATCHES = [
         struct.pack("<I", 0x52822160),
     ),
     (
+        "btif_av_state_idle_handler disable av_open_on_rc_timer (0x838fc)",
+        0x838FC,
+        struct.pack("<I", 0x9404F248),
+        struct.pack("<I", 0xD503201F),
+    ),
+    (
         "BTA_DM_COD Class of Device -> Headphones 0x240418 (0x26e74c)",
         0x26E74C,
         b"\x5a\x02\x0c",
         b"\x24\x04\x18",
+    ),
+    (
+        "bta_dm_cfg link_super_tout 20s + avoid_scatter=false (0x26e754)",
+        0x26E754,
+        b"\x40\x1f\x01",
+        b"\x00\x7d\x00",
+    ),
+    (
+        "bta_dm_rm_cfg BTA_ID_JV -> BTA_ANY_ROLE (0x26e767)",
+        0x26E767,
+        b"\x17\xff\x01",
+        b"\x17\xff\x00",
+    ),
+    (
+        "bta_dm_rm_cfg BTA_ID_AV -> BTA_ANY_ROLE (0x26e76a)",
+        0x26E76A,
+        b"\x12\xff\x01",
+        b"\x12\xff\x00",
+    ),
+    (
+        "bta_dm_pm_spec[4] BTA_ID_AV ssr=0 + CONN_OPEN NO_ACTION (0x26e8df)",
+        0x26E8DF,
+        b"\x02\x20\x00\x58\x1b",
+        b"\x00\x01\x00\x00\x00",
+    ),
+    (
+        "bta_dm_pm_spec[4] BTA_ID_AV CONN_IDLE NO_ACTION (0x26e910)",
+        0x26E910,
+        b"\x20\x00\x58\x1b",
+        b"\x01\x00\x00\x00",
+    ),
+    (
+        "bta_dm_pm_spec[5] BTA_ID_JV ssr=0 + CONN_OPEN NO_ACTION (0x26e929)",
+        0x26E929,
+        b"\x01\x22\x00\x30\x75",
+        b"\x00\x01\x00\x00\x00",
+    ),
+    (
+        "bta_dm_pm_spec[5] BTA_ID_JV CONN_IDLE/BUSY NO_ACTION (0x26e95a)",
+        0x26E95A,
+        b"\x22\x00\x30\x75\x00\x00\x00\x00\x22\x00\x30\x75",
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00",
+    ),
+    (
+        "bta_dm_pm_spec[12] BTA_ID_AVK ssr=0 + CONN_OPEN NO_ACTION (0x26eb2f)",
+        0x26EB2F,
+        b"\x02\x20\x00\xb8\x0b",
+        b"\x00\x01\x00\x00\x00",
+    ),
+    (
+        "bta_dm_pm_spec[12] BTA_ID_AVK CONN_IDLE NO_ACTION (0x26eb60)",
+        0x26EB60,
+        b"\x24\x00\xb8\x0b",
+        b"\x01\x00\x00\x00",
     ),
 ]
 
@@ -105,8 +181,8 @@ def pull_bluetooth_so(adb_bin: str, serial: str | None, dest: Path) -> None:
 def patch_bluetooth_so(raw: bytes) -> bytes:
     in_sha = hashlib.sha256(raw).hexdigest()
     print(f"Input bluetooth.default.so: {len(raw)} bytes (sha256={in_sha})")
-    if in_sha == PATCHED_SHA256_OPM1_221111_001:
-        print("Input binary is already patched for OPM1.221111.001 — keeping as-is.")
+    if in_sha and in_sha == PATCHED_SHA256_OPM1_221111_001:
+        print("Input binary is already patched for v1.7 OPM1.221111.001 — keeping as-is.")
         return raw
 
     buf = bytearray(raw)
@@ -126,8 +202,13 @@ def patch_bluetooth_so(raw: bytes) -> bytes:
     out_bytes = bytes(buf)
     out_sha = hashlib.sha256(out_bytes).hexdigest()
     print(f"Patched bluetooth.default.so sha256={out_sha}")
-    if in_sha == STOCK_SHA256_OPM1_221111_001 and out_sha != PATCHED_SHA256_OPM1_221111_001:
-        raise RuntimeError("Unexpected output SHA-256 after patching!")
+    if PATCHED_SHA256_OPM1_221111_001 and in_sha in (
+        STOCK_SHA256_OPM1_221111_001,
+        LEGACY_V14_SHA256_OPM1_221111_001,
+        LEGACY_V15_SHA256_OPM1_221111_001,
+    ):
+        if out_sha != PATCHED_SHA256_OPM1_221111_001:
+            raise RuntimeError(f"Unexpected output SHA-256 after patching: {out_sha}")
     return out_bytes
 
 

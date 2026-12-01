@@ -8,9 +8,9 @@ This repository unlocks the dormant Android Auto / Fluoride A2DP Sink stack alre
 
 ---
 
-## Why Stock Glass EE2 Cannot Act as Headphones (The 4 Hidden Gates)
+## Why Stock Glass EE2 Cannot Act as Headphones (The 5 Hidden Gates)
 
-Enabling `A2DP Sink` on Glass EE2 (`OPM1.221111.001`) requires clearing four separate gates across Java, SELinux properties, ARM64 Fluoride native code, and Android AudioFocus:
+Enabling reliable `A2DP Sink` on Glass EE2 (`OPM1.221111.001`) requires clearing five separate gates across Java, SELinux properties, ARM64 Fluoride native code, link power/role policy, and Android AudioFocus:
 
 1. **AOSP RRO Resource Gate (`Bluetooth.apk`):**
    `profile_supported_a2dp_sink` and `profile_supported_avrcp_controller` default to `false`, and `<service android:name=".a2dpsink.A2dpSinkService" android:enabled="false"/>` is disabled in the manifest.
@@ -26,9 +26,14 @@ Enabling `A2DP Sink` on Glass EE2 (`OPM1.221111.001`) requires clearing four sep
    - Stock `BTA_DM_COD` advertises `0x5A020C` (`Major = 0x02 Phone / Smartphone`), which **iOS (`Settings → Bluetooth`) hides** from headphone pairing.
    - **Fix:** `scripts/build_magisk_module.py` pulls `/system/lib64/hw/bluetooth.default.so` from your own EE2, patches 4 ARM64 instructions in `bta_av_api_register` / `bta_av_dereg_comp` + the 3-byte `BTA_DM_COD` (`0x240418` = `Audio | Rendering`, `Audio/Video`, `Headphones`), and bind-mounts it systemlessly via Magisk.
 
-4. **Android 8.1 Car Head-Unit Mute Quirk (`A2dpSinkStreamHandler`):**
-   In Android 8.1 (`OPM1`), AOSP designed `A2dpSinkService` for Android Auto dashboards and keeps the native Fluoride `AudioTrack` muted (`STATE_FOCUS_LOST`) when a phone starts streaming until a local `MediaBrowser` client connected to `A2dpMediaBrowserService` dispatches `play()` (`SNK_PLAY` -> `informAudioFocusStateNative(1)` + gain `1.0f`).
-   - **Fix:** Tiny 16 KB zero-dependency app (`dist/GlassHeadphoneBridge.apk`, source in `bridge-app/`) that runs on boot and automatically grants sink audio focus whenever streaming starts (automatically yields if `GlassMate` is installed, which has the same bridge built in).
+4. **Android 8.1 Car Head-Unit Mute & Connectability Quirks (`A2dpSinkStreamHandler` / `A2dpSinkService`):**
+   - In Android 8.1 (`OPM1`), AOSP designed `A2dpSinkService` for Android Auto dashboards and keeps the native Fluoride `AudioTrack` muted (`STATE_FOCUS_LOST`) when a phone starts streaming until a local `MediaBrowser` client connected to `A2dpMediaBrowserService` dispatches `play()` (`SNK_PLAY` -> `informAudioFocusStateNative(1)` + gain `1.0f`).
+   - `A2dpSinkService.setPriority()` writes `Settings.Global` without `Binder.clearCallingIdentity()`, and Page Scan (`SCAN_MODE_CONNECTABLE`) must be re-asserted down to the controller after ACL disconnects so repeated disconnect/reconnect cycles succeed immediately without initiating unsolicited outgoing connections.
+   - **Fix:** Tiny 16 KB zero-dependency app (`dist/GlassHeadphoneBridge.apk`, source in `bridge-app/`, granted `WRITE_SECURE_SETTINGS` by `service.sh`) that unmutes streaming audio, maintains `PRIORITY_ON (100)` (never `PRIORITY_AUTO_CONNECT`), and re-enforces `SCAN_MODE_CONNECTABLE` across disconnects (automatically yields if `GlassMate` is installed, which has the same bridge built in).
+
+5. **Fluoride Idle Link Drops, Piconet Role Stealing & Speaker Hijacking (`bluetooth.default.so`):**
+   - Stock EE2 Fluoride tables force aggressive Slave-initiated Sniff/SSR (`1.28s` `Sniff4` after 3s idle on `BTA_ID_AVK`, `500ms` Sniff + SSR on `BTA_ID_AV`, `Sniff2` on `BTA_ID_JV`), a tight `5.0s` Link Supervision Timeout, `BTA_MASTER_ROLE_PREF` role stealing, and a 2-second `av_open_on_rc_timer` that initiates unsolicited outgoing `BTA_AvOpen` whenever AVRCP opens (hijacking audio from other Bluetooth speakers or colliding with incoming AVDTP setups).
+   - **Fix:** `scripts/build_magisk_module.py` neutralizes `av_open_on_rc_timer`, sets `BTA_ANY_ROLE` on `AV` + `JV`, widens LSTO to `20s`, and sets Slave-side Sniff/SSR entries to `BTA_DM_PM_NO_ACTION` (`ssr=0`) while preserving `allow_mask` so the phone Master governs Sniff cleanly without idle disconnects. (`service.sh` also enables RSA-authenticated Wireless ADB on TCP port `5555`.)
 
 ---
 
@@ -61,7 +66,7 @@ Connect your Glass EE2 over USB with USB Debugging enabled and run:
 python3 scripts/build_magisk_module.py
 ```
 
-This pulls `/system/lib64/hw/bluetooth.default.so` directly from your Glass EE2, verifies its `OPM1.221111.001` SHA-256 (`e1258d8466403ff8235160e57498e340fac4ae0e693927a23a3b78bc67b13f7f`), applies the 5 byte patches, and outputs:
+This pulls `/system/lib64/hw/bluetooth.default.so` directly from your Glass EE2, verifies its `OPM1.221111.001` SHA-256 (`e1258d8466403ff8235160e57498e340fac4ae0e693927a23a3b78bc67b13f7f`), applies the 15 binary patches, and outputs:
 
 ```
 dist/glass_ee2_a2dp_sink_magisk.zip
@@ -92,7 +97,7 @@ On Glass EE2:
 
 ## Binary Patch Reference (`OPM1.221111.001` `bluetooth.default.so`)
 
-For complete auditability, here are the exact 5 patches applied by `scripts/build_magisk_module.py` to `/system/lib64/hw/bluetooth.default.so` (`3,058,296` bytes):
+For complete auditability, here are the exact patches applied by `scripts/build_magisk_module.py` to `/system/lib64/hw/bluetooth.default.so` (`3,058,296` bytes):
 
 | File Offset | Virtual Addr | Function / Symbol | Original Bytes & Instruction | Patched Bytes & Instruction | Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -100,10 +105,20 @@ For complete auditability, here are the exact 5 patches applied by `scripts/buil
 | `0x02FB2C` | `0x040B2C` | `bta_av_api_register` | `40 21 82 52`<br>`mov w0, #0x110a` | `E0 03 14 2A`<br>`mov w0, w20` | Pass `0x110B` (`UUID_SERVCLASS_AUDIO_SINK`) to `A2DP_AddRecord()` |
 | `0x02FB44` | `0x040B44` | `bta_av_api_register` | `40 21 82 52`<br>`mov w0, #0x110a` | `E0 03 14 2A`<br>`mov w0, w20` | Pass `0x110B` to `bta_sys_add_uuid()` (EIR + Adapter UUIDs) |
 | `0x02DB64` | `0x03EB64` | `bta_av_dereg_comp` | `40 21 82 52`<br>`mov w0, #0x110a` | `60 21 82 52`<br>`mov w0, #0x110b` | Cleanly remove `0x110B` UUID on Bluetooth disable |
+| `0x0838FC` | `0x0948FC` | `btif_av_state_idle_handler` | `48 F2 04 94`<br>`bl alarm_set_on_mloop` | `1F 20 03 D5`<br>`nop` | Disable 2s `av_open_on_rc_timer` (prevents speaker hijacking & AVDTP signaling collisions) |
 | `0x26E74C` | `0x27F74C` | `bta_dm_cfg.dev_class` | `5A 02 0C`<br>`Phone / Smartphone` | `24 04 18`<br>`Audio\|Rendering, Audio/Video, Headphones` | Advertise standard Bluetooth Headphones CoD (`0x240418`) for iOS discovery |
+| `0x26E754` | `0x27F754` | `bta_dm_cfg` (`link_super_tout`, `avoid_scatter`) | `40 1F 01`<br>`5.0s LSTO, avoid_scatter=1` | `00 7D 00`<br>`20.0s LSTO, avoid_scatter=0` | Widen Link Supervision Timeout to `20s` and disable forced scatternet role switches |
+| `0x26E767` | `0x27F767` | `bta_dm_rm_cfg` (`BTA_ID_JV`) | `17 FF 01`<br>`BTA_MASTER_ROLE_PREF` | `17 FF 00`<br>`BTA_ANY_ROLE` | Stop RFCOMM sockets (`BTA_ID_JV`) from stealing Master role on the phone's ACL link |
+| `0x26E76A` | `0x27F76A` | `bta_dm_rm_cfg` (`BTA_ID_AV`) | `12 FF 01`<br>`BTA_MASTER_ROLE_PREF` | `12 FF 00`<br>`BTA_ANY_ROLE` | Let the paired phone keep Master role of its piconet instead of EE2 stealing Master |
+| `0x26E8DF` | `0x27F8DF` | `bta_dm_pm_spec[4]` (`BTA_ID_AV` `ssr`, `CONN_OPEN`) | `02 20 00 58 1B`<br>`SSR=2, 500ms Sniff @ 7s` | `00 01 00 00 00`<br>`SSR=0, NO_ACTION` | Disable Sniff Subrating & forced `500ms` Sniff on idle A2DP open |
+| `0x26E910` | `0x27F910` | `bta_dm_pm_spec[4]` (`BTA_ID_AV` `CONN_IDLE`) | `20 00 58 1B`<br>`500ms Sniff @ 7s` | `01 00 00 00`<br>`NO_ACTION` | Keep idle A2DP link governed by the phone Master without dropping |
+| `0x26E929` | `0x27F929` | `bta_dm_pm_spec[5]` (`BTA_ID_JV` `ssr`, `CONN_OPEN`) | `01 22 00 30 75`<br>`SSR=1, Sniff2 @ 30s` | `00 01 00 00 00`<br>`SSR=0, NO_ACTION` | Prevent RFCOMM sockets from forcing Slave-initiated Sniff/SSR at 30s |
+| `0x26E95A` | `0x27F95A` | `bta_dm_pm_spec[5]` (`BTA_ID_JV` `CONN_IDLE`/`BUSY`) | `22 00 30 75 ... 22 00 30 75`<br>`Sniff2 @ 30s` | `01 00 00 00 ... 01 00 00 00`<br>`NO_ACTION` | Let phone Master manage Sniff cleanly when RFCOMM + A2DP coexist |
+| `0x26EB2F` | `0x27FB2F` | `bta_dm_pm_spec[12]` (`BTA_ID_AVK` `ssr`, `CONN_OPEN`) | `02 20 00 B8 0B`<br>`SSR=2, 500ms Sniff @ 3s` | `00 01 00 00 00`<br>`SSR=0, NO_ACTION` | Disable Sniff Subrating & forced `500ms` Sniff on A2DP Sink open |
+| `0x26EB60` | `0x27FB60` | `bta_dm_pm_spec[12]` (`BTA_ID_AVK` `CONN_IDLE`) | `24 00 B8 0B`<br>`1.28s Sniff4 @ 3s` | `01 00 00 00`<br>`NO_ACTION` | Eliminate forced `1.28s` ultra-deep Sniff drops on silent A2DP Sink links |
 
 - **Stock `bluetooth.default.so` SHA-256:** `e1258d8466403ff8235160e57498e340fac4ae0e693927a23a3b78bc67b13f7f`
-- **Patched `bluetooth.default.so` SHA-256:** `609f4b7f545982258da909544a84cdc874c1cfb6c689ee7fb322f9ac3e491c61`
+- **Patched `bluetooth.default.so` SHA-256 (`v1.7`):** `e14bdcca3dfe3a033e6a6673b231481c3809b012f0b0c0deb474f9692e4fcd71`
 
 ---
 
@@ -123,6 +138,7 @@ Disable or remove **Glass EE2 Bluetooth Headphone (A2DP Sink + AVRCP)** in Magis
 adb shell su -c '
   setprop persist.service.bt.a2dp.sink false
   setprop persist.service.bt.avrcp.controller false
+  setprop persist.adb.tcp.port -1
   pm enable com.android.bluetooth/.a2dp.A2dpService
   pm enable com.android.bluetooth/.hfp.HeadsetService
   pm disable com.android.bluetooth/.a2dpsink.A2dpSinkService
