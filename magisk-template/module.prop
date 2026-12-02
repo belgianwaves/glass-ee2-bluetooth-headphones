@@ -1,6 +1,6 @@
 id=glass_a2dp_sink
 name=Glass EE2 Bluetooth Headphone (A2DP Sink + AVRCP)
-version=v1.7
-versionCode=8
+version=v1.8
+versionCode=9
 author=BW
-description=Enables native Bluetooth A2DP Audio Sink, AVRCP Controller, and Wireless ADB (TCP 5555) on Google Glass EE2 with reliable user-initiated connect/reconnect, zero speaker hijacking, idle link stability, and AVB boot warning suppression.
+description=Enables native Bluetooth A2DP Audio Sink, AVRCP Controller, and Wireless ADB (TCP 5555) on Google Glass EE2 with WCN3990 IBS freeze prevention, reliable connect/reconnect, zero speaker hijacking, idle link stability, and AVB boot warning suppression.

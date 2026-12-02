@@ -8,9 +8,9 @@ This repository unlocks the dormant Android Auto / Fluoride A2DP Sink stack alre
 
 ---
 
-## Why Stock Glass EE2 Cannot Act as Headphones (The 5 Hidden Gates)
+## Why Stock Glass EE2 Cannot Act as Headphones (The 6 Hidden Gates)
 
-Enabling reliable `A2DP Sink` on Glass EE2 (`OPM1.221111.001`) requires clearing five separate gates across Java, SELinux properties, ARM64 Fluoride native code, link power/role policy, and Android AudioFocus:
+Enabling reliable `A2DP Sink` on Glass EE2 (`OPM1.221111.001`) requires clearing six separate gates across Java, SELinux properties, ARM64 Fluoride native code, link power/role policy, Qualcomm WCN3990 UART sleep, and Android AudioFocus:
 
 1. **AOSP RRO Resource Gate (`Bluetooth.apk`):**
    `profile_supported_a2dp_sink` and `profile_supported_avrcp_controller` default to `false`, and `<service android:name=".a2dpsink.A2dpSinkService" android:enabled="false"/>` is disabled in the manifest.
@@ -33,7 +33,11 @@ Enabling reliable `A2DP Sink` on Glass EE2 (`OPM1.221111.001`) requires clearing
 
 5. **Fluoride Idle Link Drops, Piconet Role Stealing & Speaker Hijacking (`bluetooth.default.so`):**
    - Stock EE2 Fluoride tables force aggressive Slave-initiated Sniff/SSR (`1.28s` `Sniff4` after 3s idle on `BTA_ID_AVK`, `500ms` Sniff + SSR on `BTA_ID_AV`, `Sniff2` on `BTA_ID_JV`), a tight `5.0s` Link Supervision Timeout, `BTA_MASTER_ROLE_PREF` role stealing, and a 2-second `av_open_on_rc_timer` that initiates unsolicited outgoing `BTA_AvOpen` whenever AVRCP opens (hijacking audio from other Bluetooth speakers or colliding with incoming AVDTP setups).
-   - **Fix:** `scripts/build_magisk_module.py` neutralizes `av_open_on_rc_timer`, sets `BTA_ANY_ROLE` on `AV` + `JV`, widens LSTO to `20s`, and sets Slave-side Sniff/SSR entries to `BTA_DM_PM_NO_ACTION` (`ssr=0`) while preserving `allow_mask` so the phone Master governs Sniff cleanly without idle disconnects. (`service.sh` also enables RSA-authenticated Wireless ADB on TCP port `5555`.)
+   - **Fix:** `scripts/build_magisk_module.py` neutralizes `av_open_on_rc_timer`, sets `BTA_ANY_ROLE` on `AV` + `JV`, widens LSTO to `20s`, and sets Slave-side Sniff/SSR entries to `BTA_DM_PM_NO_ACTION` (`ssr=0`) while preserving `allow_mask` so the phone Master governs Sniff cleanly without idle disconnects.
+
+6. **Qualcomm `WCN3990` (`cherokee`) UART In-Band Sleep (`IBS`) SoC Lockups (`android.hardware.bluetooth@1.0-impl-qti.so`):**
+   - When an A2DP Sink connection sits idle (not streaming audio), Qualcomm's `IbsHandler` sends `IBS_SLEEP_IND (0xFE)` and votes `/dev/ttyHS0` UART clock off. On Glass EE2 (`OPM1.221111.001`), the `WCN3990` Bluetooth SoC periodically stops acknowledging `IBS_WAKE_IND (0xFD)` (`WakeRetransTimeout: Failed to get wake ack from the SOC`), silently dropping the phone's link and ignoring reconnect pages until the HAL kills and restarts Bluetooth.
+   - **Fix:** `service.sh` sets `persist.service.bdroid.sibs=false`, causing `IbsHandler::IsEnabled()` to return `false` and `PatchDLManager::GetTlvFile()` to clear `WCN3990` NVM Tag `0x11` bit 7 (Software IBS) and Tag `0x1B` bit 0 (Deep Sleep) during chip initialization. (`service.sh` also enables RSA-authenticated Wireless ADB on TCP port `5555`.)
 
 ---
 
@@ -118,7 +122,7 @@ For complete auditability, here are the exact patches applied by `scripts/build_
 | `0x26EB60` | `0x27FB60` | `bta_dm_pm_spec[12]` (`BTA_ID_AVK` `CONN_IDLE`) | `24 00 B8 0B`<br>`1.28s Sniff4 @ 3s` | `01 00 00 00`<br>`NO_ACTION` | Eliminate forced `1.28s` ultra-deep Sniff drops on silent A2DP Sink links |
 
 - **Stock `bluetooth.default.so` SHA-256:** `e1258d8466403ff8235160e57498e340fac4ae0e693927a23a3b78bc67b13f7f`
-- **Patched `bluetooth.default.so` SHA-256 (`v1.7`):** `e14bdcca3dfe3a033e6a6673b231481c3809b012f0b0c0deb474f9692e4fcd71`
+- **Patched `bluetooth.default.so` SHA-256 (`v1.8`):** `e14bdcca3dfe3a033e6a6673b231481c3809b012f0b0c0deb474f9692e4fcd71`
 
 ---
 
@@ -138,6 +142,7 @@ Disable or remove **Glass EE2 Bluetooth Headphone (A2DP Sink + AVRCP)** in Magis
 adb shell su -c '
   setprop persist.service.bt.a2dp.sink false
   setprop persist.service.bt.avrcp.controller false
+  setprop persist.service.bdroid.sibs true
   setprop persist.adb.tcp.port -1
   pm enable com.android.bluetooth/.a2dp.A2dpService
   pm enable com.android.bluetooth/.hfp.HeadsetService

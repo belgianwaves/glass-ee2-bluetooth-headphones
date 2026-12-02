@@ -2,6 +2,11 @@
 setprop persist.service.bt.a2dp.sink true
 setprop persist.service.bt.avrcp.controller true
 setprop persist.service.bt.hfp.client false
+# Disable Qualcomm WCN3990 UART In-Band Sleep (IBS): when idle on A2DP Sink,
+# WCN3990 stops answering IBS_WAKE_IND (0xFD) after IBS_SLEEP_IND, wedging the SoC.
+# Setting persist.service.bdroid.sibs=false disables host IbsHandler and clears
+# NVM Tag 0x11 bit 7 + Tag 0x1B bit 0 during PatchDLManager chip init.
+setprop persist.service.bdroid.sibs false
 setprop persist.sys.usb.config diag,adb
 setprop persist.adb.tcp.port 5555
 

@@ -182,7 +182,7 @@ def patch_bluetooth_so(raw: bytes) -> bytes:
     in_sha = hashlib.sha256(raw).hexdigest()
     print(f"Input bluetooth.default.so: {len(raw)} bytes (sha256={in_sha})")
     if in_sha and in_sha == PATCHED_SHA256_OPM1_221111_001:
-        print("Input binary is already patched for v1.7 OPM1.221111.001 — keeping as-is.")
+        print("Input binary is already patched for v1.8 OPM1.221111.001 — keeping as-is.")
         return raw
 
     buf = bytearray(raw)
