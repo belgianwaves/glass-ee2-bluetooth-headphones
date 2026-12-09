@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Builds `dist/glass_ee2_a2dp_sink_magisk.zip` (v2.1: Persistent Calls + Media Audio, Speaker HFP Routing & Deep-Suspend Fix)
+Builds `dist/glass_ee2_a2dp_sink_magisk.zip` (v2.2: Native HCI EIR/Scan-Enable SDP Gate, PAN Removal, WCN3990 Coex & Auto-Reconnect)
 for Google Glass Enterprise Edition 2 (`OPM1.221111.001` / Android 8.1 Oreo) without
 redistributing proprietary binaries in Git.
 
@@ -30,7 +30,8 @@ STOCK_SHA256_OPM1_221111_001 = "e1258d8466403ff8235160e57498e340fac4ae0e693927a2
 LEGACY_V14_SHA256_OPM1_221111_001 = "609f4b7f545982258da909544a84cdc874c1cfb6c689ee7fb322f9ac3e491c61"
 LEGACY_V15_SHA256_OPM1_221111_001 = "5850da7f0cf331ffafd34da98f87e2194c8e75aa06a49e241ab662e49ee2488b"
 LEGACY_V18_SHA256_OPM1_221111_001 = "e14bdcca3dfe3a033e6a6673b231481c3809b012f0b0c0deb474f9692e4fcd71"
-PATCHED_SHA256_OPM1_221111_001 = "94307cbab891ab6fba184a85028348118d07a1748f6da0de758e5b6eb0bdd224"
+LEGACY_V21_SHA256_OPM1_221111_001 = "94307cbab891ab6fba184a85028348118d07a1748f6da0de758e5b6eb0bdd224"
+PATCHED_SHA256_OPM1_221111_001 = "7f2755ee76d0987939a6cbe5f034137ff9b2f70c3c178c4c4b2023c4a06e2622"
 
 QTI_STOCK_SHA256_OPM1_221111_001 = "d2add86ae5ec8ea33f0e28b5f0206c62704a1c5ea076be192995482dc04a4bb2"
 QTI_PATCHED_SHA256_OPM1_221111_001 = "cf849695d79b501c4822d2605aa9e70f56fea92b50cbc0c7193604b988db2013"
@@ -173,6 +174,68 @@ PATCHES = [
         (b"\x24\x00\xb8\x0b",),
         b"\x01\x00\x00\x00",
     ),
+    (
+        "bta_dm_eir_cfg exclude PANU/NAP/GN 0x1115..0x1117 from EIR mask (0x26ec64)",
+        0x26EC64,
+        (b"\xff\xff\xff\xff",),
+        b"\xff\xff\xf1\xff",
+    ),
+    (
+        "BTM_WriteEIR + btsnd_hcic_write_scan_enable SDP readiness gate on bta_hf_client_cb.scb.sdp_handle (0x14b508)",
+        0x14B508,
+        (
+            bytes.fromhex(
+                "480c00d008e147f949df8b52410800f0400080520869693821443d91a001a0721f0d0071e30000547835fb9706000014"
+            ),
+        ),
+        struct.pack(
+            "<12I",
+            0xB0000C88,
+            0xB940E108,
+            0x350001E8,
+            0xAA1303E0,
+            0x9401DA60,
+            0x1400000F,
+            0xB0000C88,
+            0xB940E108,
+            0x7100011F,
+            0x1A8003E0,
+            0xF81E0FF3,
+            0x1400B6D0,
+        ),
+    ),
+    (
+        "btsnd_hcic_write_scan_enable jump to HFP SDP readiness gate (0x179070)",
+        0x179070,
+        (struct.pack("<I", 0xF81E0FF3),),
+        struct.pack("<I", 0x17FF492C),
+    ),
+    (
+        "bta_dm_eir_update_uuid restore HCI_Write_Scan_Enable once 0x111E HFP SDP record & EIR are live (0x35730)",
+        0x35730,
+        (
+            bytes.fromhex(
+                "a80240391f110071830100540815009008c546f9fd7b42a9f44f41a9610f00d0029d42b9039942b921b4389160a08052f50743f8eb8cff17"
+            ),
+        ),
+        struct.pack(
+            "<14I",
+            0x360001D4,
+            0x528223C8,
+            0x6B28227F,
+            0x54000161,
+            0x90001508,
+            0xF947E108,
+            0x79781109,
+            0x7978150A,
+            0x7200053F,
+            0x1A9F07E0,
+            0x331F0140,
+            0x34000060,
+            0x94050E44,
+            0xD503201F,
+        ),
+    ),
 ]
 
 # Exact patch for Glass EE2 OPM1.221111.001 /vendor/lib64/hw/android.hardware.bluetooth@1.0-impl-qti.so:
@@ -264,8 +327,8 @@ def patch_audio_policy_xml(raw: bytes) -> bytes:
 def apply_patch_table(raw: bytes, label: str, table: list, expected_out_sha: str, valid_in_shas: tuple[str, ...]) -> bytes:
     in_sha = hashlib.sha256(raw).hexdigest()
     print(f"Input {label}: {len(raw)} bytes (sha256={in_sha})")
-    if in_sha == expected_out_sha:
-        print(f"Input {label} is already patched for v2.1 OPM1.221111.001 — keeping as-is.")
+    if expected_out_sha and in_sha == expected_out_sha:
+        print(f"Input {label} is already patched for v2.2 OPM1.221111.001 — keeping as-is.")
         return raw
 
     buf = bytearray(raw)
@@ -302,6 +365,7 @@ def patch_bluetooth_so(raw: bytes) -> bytes:
             LEGACY_V14_SHA256_OPM1_221111_001,
             LEGACY_V15_SHA256_OPM1_221111_001,
             LEGACY_V18_SHA256_OPM1_221111_001,
+            LEGACY_V21_SHA256_OPM1_221111_001,
         ),
     )
 

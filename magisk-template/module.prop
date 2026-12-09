@@ -1,6 +1,6 @@
 id=glass_a2dp_sink
 name=Glass EE2 Bluetooth Headset (Calls + Media Audio)
-version=v2.1
-versionCode=11
+version=v2.2
+versionCode=12
 author=BW
-description=Exposes Google Glass EE2 like Glass XE with persistent Phone calls (HFP 1.6 Hands-Free Client + WBS mSBC routed to Speaker) and Media audio (A2DP Sink + AVRCP), SDP readiness gating, pure 0x240404 CoD, Snapdragon XR1 deep-suspend (~1.6%/hr), Wireless ADB (TCP 5555), and AVB warning suppression.
+description=Exposes Google Glass EE2 like Glass XE with persistent Phone calls (HFP 1.6 Hands-Free Client + WBS mSBC routed to Speaker) and Media audio (A2DP Sink + AVRCP), native HCI EIR & Scan-Enable SDP gating, PAN removal, pure 0x240404 CoD, Snapdragon XR1 deep-suspend (~1.6%/hr), Wireless ADB (TCP 5555), and AVB warning suppression.

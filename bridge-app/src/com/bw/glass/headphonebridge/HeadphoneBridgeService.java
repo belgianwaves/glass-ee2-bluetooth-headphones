@@ -51,7 +51,10 @@ public final class HeadphoneBridgeService extends Service {
     private static final int HFP_AUDIO_STATE_CONNECTED = 2;
 
     private static final long SDP_READY_POLL_MS = 150L;
-    private static final long SDP_READY_TIMEOUT_MS = 3500L;
+    private static final long SDP_READY_TIMEOUT_MS = 4500L;
+    private static final long SDP_POST_BIND_SETTLE_MS = 650L;
+    private static final long POST_STARTUP_HFP_RECONNECT_MS = 1600L;
+    private static final long POST_STARTUP_SINK_RECONNECT_MS = 2500L;
 
     public static final int CALL_STATE_ACTIVE = 0;
     public static final int CALL_STATE_HELD = 1;
@@ -166,7 +169,22 @@ public final class HeadphoneBridgeService extends Service {
     private boolean pendingPlayGrant;
     private boolean waitingForSdpRecords;
     private long sdpWaitDeadlineElapsedMs;
+    private long proxiesReadySinceElapsedMs;
     private long activeCallStartElapsedMs;
+
+    private final Runnable reconnectHfpAfterStartup = new Runnable() {
+        @Override
+        public void run() {
+            reconnectProfileOnceIfDisconnected(hfpProxy, "HFP Client");
+        }
+    };
+
+    private final Runnable reconnectSinkAfterStartup = new Runnable() {
+        @Override
+        public void run() {
+            reconnectProfileOnceIfDisconnected(sinkProxy, "A2DP Sink");
+        }
+    };
 
     private final Runnable sdpReadinessPoll = new Runnable() {
         @Override
@@ -184,6 +202,7 @@ public final class HeadphoneBridgeService extends Service {
                 Log.i(TAG, "Headset SDP readiness gate complete (ready=" + ready + ") — enabling SCAN_MODE_CONNECTABLE");
                 ensureConnectableScanMode(true);
                 connectBrowserIfNeeded();
+                schedulePostStartupHeadsetReconnect();
             } else {
                 mainHandler.postDelayed(this, SDP_READY_POLL_MS);
             }
@@ -211,11 +230,13 @@ public final class HeadphoneBridgeService extends Service {
                 sinkBindingInFlight = false;
                 sinkProxy = proxy;
                 Log.i(TAG, "Bound BluetoothA2dpSink profile proxy");
+                updateProxiesReadyTimestamp();
                 syncSinkFromProxy(proxy);
             } else if (profile == PROFILE_HEADSET_CLIENT) {
                 hfpBindingInFlight = false;
                 hfpProxy = proxy;
                 Log.i(TAG, "Bound BluetoothHeadsetClient profile proxy");
+                updateProxiesReadyTimestamp();
                 syncHfpFromProxy(proxy);
             }
         }
@@ -225,10 +246,12 @@ public final class HeadphoneBridgeService extends Service {
             if (profile == PROFILE_A2DP_SINK) {
                 sinkBindingInFlight = false;
                 sinkProxy = null;
+                proxiesReadySinceElapsedMs = 0L;
                 Log.w(TAG, "BluetoothA2dpSink profile proxy disconnected");
             } else if (profile == PROFILE_HEADSET_CLIENT) {
                 hfpBindingInFlight = false;
                 hfpProxy = null;
+                proxiesReadySinceElapsedMs = 0L;
                 activeCallStartElapsedMs = 0L;
                 publishCallSnapshot(null);
                 Log.w(TAG, "BluetoothHeadsetClient profile proxy disconnected");
@@ -250,6 +273,7 @@ public final class HeadphoneBridgeService extends Service {
                     if (dev != null) {
                         ensureProfilePriorityOn(dev, sinkProxy, "A2DP Sink");
                     }
+                    exitDiscoverableIfActive();
                     ensureConnectableScanMode(false);
                     connectBrowserIfNeeded();
                 } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
@@ -266,6 +290,7 @@ public final class HeadphoneBridgeService extends Service {
                         ensureProfilePriorityOn(dev, hfpProxy, "HFP Client");
                         refreshHfpCalls(dev, true);
                     }
+                    exitDiscoverableIfActive();
                     ensureConnectableScanMode(false);
                 } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
                     activeCallStartElapsedMs = 0L;
@@ -298,10 +323,13 @@ public final class HeadphoneBridgeService extends Service {
             } else if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
                 int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
                 if (state == BluetoothAdapter.STATE_ON) {
+                    proxiesReadySinceElapsedMs = 0L;
                     gateScanModeUntilSdpReady();
                 } else if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
                     waitingForSdpRecords = false;
+                    proxiesReadySinceElapsedMs = 0L;
                     mainHandler.removeCallbacks(sdpReadinessPoll);
+                    cancelPostStartupHeadsetReconnect();
                     activeCallStartElapsedMs = 0L;
                     publishCallSnapshot(null);
                     releaseProxies();
@@ -318,6 +346,7 @@ public final class HeadphoneBridgeService extends Service {
                 if (bondState == BluetoothDevice.BOND_BONDED && dev != null) {
                     ensureProfilePriorityOn(dev, sinkProxy, "A2DP Sink");
                     ensureProfilePriorityOn(dev, hfpProxy, "HFP Client");
+                    exitDiscoverableIfActive();
                 }
             }
         }
@@ -366,6 +395,7 @@ public final class HeadphoneBridgeService extends Service {
         }
         waitingForSdpRecords = false;
         mainHandler.removeCallbacks(sdpReadinessPoll);
+        cancelPostStartupHeadsetReconnect();
         if (receiverRegistered) {
             try {
                 unregisterReceiver(btReceiver);
@@ -398,6 +428,7 @@ public final class HeadphoneBridgeService extends Service {
             mainHandler.removeCallbacks(sdpReadinessPoll);
             ensureConnectableScanMode(true);
             connectBrowserIfNeeded();
+            schedulePostStartupHeadsetReconnect();
             return;
         }
         waitingForSdpRecords = true;
@@ -410,10 +441,31 @@ public final class HeadphoneBridgeService extends Service {
         mainHandler.postDelayed(sdpReadinessPoll, SDP_READY_POLL_MS);
     }
 
+    private void updateProxiesReadyTimestamp() {
+        boolean needSink = isA2dpSinkServiceAvailable();
+        boolean needHfp = isHfpClientServiceAvailable();
+        boolean bound = (!needSink || sinkProxy != null) && (!needHfp || hfpProxy != null);
+        if (bound) {
+            if (proxiesReadySinceElapsedMs == 0L) {
+                proxiesReadySinceElapsedMs = SystemClock.elapsedRealtime();
+            }
+        } else {
+            proxiesReadySinceElapsedMs = 0L;
+        }
+    }
+
     private boolean areHeadsetSdpRecordsReady(BluetoothAdapter adapter) {
         boolean needSink = isA2dpSinkServiceAvailable();
         boolean needHfp = isHfpClientServiceAvailable();
         if (!needSink && !needHfp) return true;
+        if ((needSink && sinkProxy == null) || (needHfp && hfpProxy == null)) {
+            return false;
+        }
+        updateProxiesReadyTimestamp();
+        if (proxiesReadySinceElapsedMs == 0L
+                || SystemClock.elapsedRealtime() - proxiesReadySinceElapsedMs < SDP_POST_BIND_SETTLE_MS) {
+            return false;
+        }
         try {
             Method getUuids = BluetoothAdapter.class.getMethod("getUuids");
             ParcelUuid[] uuids = (ParcelUuid[]) getUuids.invoke(adapter);
@@ -427,6 +479,51 @@ public final class HeadphoneBridgeService extends Service {
             return hasSink && hasHfp;
         } catch (Throwable t) {
             return true;
+        }
+    }
+
+    private void exitDiscoverableIfActive() {
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null || adapter.getState() != BluetoothAdapter.STATE_ON) return;
+        try {
+            if (adapter.getScanMode() == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE) {
+                boolean ok = invokeSetScanMode(adapter, BluetoothAdapter.SCAN_MODE_CONNECTABLE, 120);
+                Log.i(TAG, "Exited SCAN_MODE_CONNECTABLE_DISCOVERABLE after bond/connect -> " + ok);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void schedulePostStartupHeadsetReconnect() {
+        cancelPostStartupHeadsetReconnect();
+        mainHandler.postDelayed(reconnectHfpAfterStartup, POST_STARTUP_HFP_RECONNECT_MS);
+        mainHandler.postDelayed(reconnectSinkAfterStartup, POST_STARTUP_SINK_RECONNECT_MS);
+    }
+
+    private void cancelPostStartupHeadsetReconnect() {
+        mainHandler.removeCallbacks(reconnectHfpAfterStartup);
+        mainHandler.removeCallbacks(reconnectSinkAfterStartup);
+    }
+
+    private void reconnectProfileOnceIfDisconnected(BluetoothProfile proxy, String label) {
+        if (proxy == null) return;
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null || adapter.getState() != BluetoothAdapter.STATE_ON) return;
+        try {
+            List<BluetoothDevice> connected = proxy.getConnectedDevices();
+            if (connected != null && !connected.isEmpty()) return;
+            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+            if (bonded == null || bonded.isEmpty()) return;
+            Method connectMethod = proxy.getClass().getMethod("connect", BluetoothDevice.class);
+            for (BluetoothDevice dev : bonded) {
+                if (!isCandidatePhoneOrAudioSource(dev)) continue;
+                ensureProfilePriorityOn(dev, proxy, label);
+                Object ok = connectMethod.invoke(proxy, dev);
+                Log.i(TAG, "Post-startup one-shot " + label + " reconnect to " + dev.getAddress() + " -> " + ok);
+                break;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "reconnectProfileOnceIfDisconnected(" + label + ") failed: " + t.getMessage());
         }
     }
 

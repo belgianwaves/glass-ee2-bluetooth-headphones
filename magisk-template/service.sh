@@ -26,6 +26,8 @@ fi
 # and stop Bluetooth cleanly BEFORE mutating PackageManager state so com.android.bluetooth
 # is never SIGKILLed mid-connection (which could expose a transient half-started SDP table).
 PKG_DUMP="$(dumpsys package com.android.bluetooth 2>/dev/null)"
+DISABLED_DUMP="$(printf '%s\n' "$PKG_DUMP" | sed -n '/disabledComponents:/,/enabledComponents:/p')"
+ENABLED_DUMP="$(printf '%s\n' "$PKG_DUMP" | sed -n '/enabledComponents:/,/^[[:space:]]*[a-zA-Z]*:/p')"
 NEED_PM_APPLY=0
 
 for comp in \
@@ -33,7 +35,7 @@ for comp in \
   com.android.bluetooth.a2dpsink.mbs.A2dpMediaBrowserService \
   com.android.bluetooth.avrcpcontroller.AvrcpControllerService \
   com.android.bluetooth.hfpclient.HeadsetClientService; do
-  if ! printf '%s\n' "$PKG_DUMP" | grep -q " $comp$"; then
+  if ! printf '%s\n' "$ENABLED_DUMP" | grep -q " $comp$"; then
     NEED_PM_APPLY=1
   fi
 done
@@ -42,17 +44,18 @@ for comp in \
   com.android.bluetooth.hfpclient.connserv.HfpClientConnectionService \
   com.android.bluetooth.a2dp.A2dpService \
   com.android.bluetooth.hfp.HeadsetService \
+  com.android.bluetooth.pan.PanService \
   com.android.bluetooth.pbap.BluetoothPbapService \
   com.android.bluetooth.opp.BluetoothOppService \
   com.android.bluetooth.opp.BluetoothOppReceiver \
   com.android.bluetooth.hid.HidService \
   com.android.bluetooth.hdp.HealthService; do
-  if ! printf '%s\n' "$PKG_DUMP" | grep -q " $comp$"; then
+  if ! printf '%s\n' "$DISABLED_DUMP" | grep -q " $comp$"; then
     NEED_PM_APPLY=1
   fi
 done
 
-if pm list packages -e 2>/dev/null | grep -qx 'package:org.codeaurora.bluetooth'; then
+if pm list packages -e 2>/dev/null | grep -Eqx 'package:(org\.codeaurora\.bluetooth|com\.google\.android\.glass\.companionservice)'; then
   NEED_PM_APPLY=1
 fi
 
@@ -63,6 +66,7 @@ if [ "$NEED_PM_APPLY" = "1" ]; then
   BT_WAS_STOPPED=1
 
   pm disable org.codeaurora.bluetooth >/dev/null 2>&1 || true
+  pm disable com.google.android.glass.companionservice >/dev/null 2>&1 || true
   pm enable com.android.bluetooth/.a2dpsink.A2dpSinkService >/dev/null 2>&1 || true
   pm enable com.android.bluetooth/.a2dpsink.mbs.A2dpMediaBrowserService >/dev/null 2>&1 || true
   pm enable com.android.bluetooth/.avrcpcontroller.AvrcpControllerService >/dev/null 2>&1 || true
@@ -70,6 +74,7 @@ if [ "$NEED_PM_APPLY" = "1" ]; then
   pm disable com.android.bluetooth/.hfpclient.connserv.HfpClientConnectionService >/dev/null 2>&1 || true
   pm disable com.android.bluetooth/.a2dp.A2dpService >/dev/null 2>&1 || true
   pm disable com.android.bluetooth/.hfp.HeadsetService >/dev/null 2>&1 || true
+  pm disable com.android.bluetooth/.pan.PanService >/dev/null 2>&1 || true
   pm disable com.android.bluetooth/.pbap.BluetoothPbapService >/dev/null 2>&1 || true
   pm disable com.android.bluetooth/.opp.BluetoothOppService >/dev/null 2>&1 || true
   pm disable com.android.bluetooth/.opp.BluetoothOppReceiver >/dev/null 2>&1 || true
