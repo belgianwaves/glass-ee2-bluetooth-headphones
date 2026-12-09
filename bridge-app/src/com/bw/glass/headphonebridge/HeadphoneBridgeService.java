@@ -15,6 +15,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.media.AudioManager;
 import android.media.browse.MediaBrowser;
 import android.media.session.MediaController;
 import android.os.Handler;
@@ -33,7 +34,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Bridges Android 8.1's `A2dpSinkService` / `A2dpMediaBrowserService` AND `HeadsetClientService`
- * on Google Glass EE2 so Glass behaves like Glass Explorer Edition (XE) with independent
+ * on Google Glass EE2 so Glass behaves like Glass Explorer Edition (XE) with persistent
  * `Phone calls` (`HFP 1.6 Hands-Free Client`) and `Media audio` (`A2DP Sink` + `AVRCP`).
  */
 public final class HeadphoneBridgeService extends Service {
@@ -46,6 +47,11 @@ public final class HeadphoneBridgeService extends Service {
     private static final int PRIORITY_ON = 100;
     private static final int STATE_PLAYING = 10;
     private static final int STATE_NOT_PLAYING = 11;
+    private static final int HFP_AUDIO_STATE_DISCONNECTED = 0;
+    private static final int HFP_AUDIO_STATE_CONNECTED = 2;
+
+    private static final long SDP_READY_POLL_MS = 150L;
+    private static final long SDP_READY_TIMEOUT_MS = 3500L;
 
     public static final int CALL_STATE_ACTIVE = 0;
     public static final int CALL_STATE_HELD = 1;
@@ -58,6 +64,10 @@ public final class HeadphoneBridgeService extends Service {
 
     private static final ParcelUuid UUID_AUDIO_SOURCE =
             ParcelUuid.fromString("0000110a-0000-1000-8000-00805f9b34fb");
+    private static final ParcelUuid UUID_AUDIO_SINK =
+            ParcelUuid.fromString("0000110b-0000-1000-8000-00805f9b34fb");
+    private static final ParcelUuid UUID_HFP_HF =
+            ParcelUuid.fromString("0000111e-0000-1000-8000-00805f9b34fb");
     private static final ParcelUuid UUID_HFP_AG =
             ParcelUuid.fromString("0000111f-0000-1000-8000-00805f9b34fb");
     private static final ParcelUuid UUID_HSP_AG =
@@ -69,6 +79,8 @@ public final class HeadphoneBridgeService extends Service {
             "android.bluetooth.a2dp-sink.profile.action.PLAYING_STATE_CHANGED";
     private static final String ACTION_HFP_CLIENT_CONNECTION_STATE_CHANGED =
             "android.bluetooth.headsetclient.profile.action.CONNECTION_STATE_CHANGED";
+    private static final String ACTION_HFP_CLIENT_AUDIO_STATE_CHANGED =
+            "android.bluetooth.headsetclient.profile.action.AUDIO_STATE_CHANGED";
     private static final String ACTION_HFP_CLIENT_CALL_CHANGED =
             "android.bluetooth.headsetclient.profile.action.AG_CALL_CHANGED";
     private static final String EXTRA_HFP_CLIENT_CALL =
@@ -152,7 +164,31 @@ public final class HeadphoneBridgeService extends Service {
     private boolean hfpBindingInFlight;
     private boolean receiverRegistered;
     private boolean pendingPlayGrant;
+    private boolean waitingForSdpRecords;
+    private long sdpWaitDeadlineElapsedMs;
     private long activeCallStartElapsedMs;
+
+    private final Runnable sdpReadinessPoll = new Runnable() {
+        @Override
+        public void run() {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null || adapter.getState() != BluetoothAdapter.STATE_ON) {
+                waitingForSdpRecords = false;
+                return;
+            }
+            bindProxiesIfNeeded();
+            boolean ready = areHeadsetSdpRecordsReady(adapter);
+            long now = SystemClock.elapsedRealtime();
+            if (ready || now >= sdpWaitDeadlineElapsedMs) {
+                waitingForSdpRecords = false;
+                Log.i(TAG, "Headset SDP readiness gate complete (ready=" + ready + ") — enabling SCAN_MODE_CONNECTABLE");
+                ensureConnectableScanMode(true);
+                connectBrowserIfNeeded();
+            } else {
+                mainHandler.postDelayed(this, SDP_READY_POLL_MS);
+            }
+        }
+    };
 
     public static boolean isGlassMateInstalled(Context context) {
         try {
@@ -237,6 +273,12 @@ public final class HeadphoneBridgeService extends Service {
                     ensureConnectableScanMode(true);
                     mainHandler.postDelayed(() -> ensureConnectableScanMode(true), 1200L);
                 }
+            } else if (ACTION_HFP_CLIENT_AUDIO_STATE_CHANGED.equals(action)) {
+                int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, HFP_AUDIO_STATE_DISCONNECTED);
+                Log.i(TAG, "HFP Client SCO audio state=" + state);
+                if (state == HFP_AUDIO_STATE_CONNECTED) {
+                    ensureSpeakerRouteForCall();
+                }
             } else if (ACTION_HFP_CLIENT_CALL_CHANGED.equals(action)) {
                 Parcelable callObj = intent.getParcelableExtra(EXTRA_HFP_CLIENT_CALL);
                 BluetoothDevice dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
@@ -256,12 +298,10 @@ public final class HeadphoneBridgeService extends Service {
             } else if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
                 int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
                 if (state == BluetoothAdapter.STATE_ON) {
-                    mainHandler.postDelayed(() -> {
-                        ensureConnectableScanMode(true);
-                        bindProxiesIfNeeded();
-                        connectBrowserIfNeeded();
-                    }, 600L);
+                    gateScanModeUntilSdpReady();
                 } else if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                    waitingForSdpRecords = false;
+                    mainHandler.removeCallbacks(sdpReadinessPoll);
                     activeCallStartElapsedMs = 0L;
                     publishCallSnapshot(null);
                     releaseProxies();
@@ -269,7 +309,7 @@ public final class HeadphoneBridgeService extends Service {
                 }
             } else if (BluetoothAdapter.ACTION_SCAN_MODE_CHANGED.equals(action)) {
                 int mode = intent.getIntExtra(BluetoothAdapter.EXTRA_SCAN_MODE, BluetoothAdapter.SCAN_MODE_NONE);
-                if (mode == BluetoothAdapter.SCAN_MODE_NONE) {
+                if (mode == BluetoothAdapter.SCAN_MODE_NONE && !waitingForSdpRecords) {
                     mainHandler.postDelayed(() -> ensureConnectableScanMode(true), 250L);
                 }
             } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
@@ -297,6 +337,7 @@ public final class HeadphoneBridgeService extends Service {
         filter.addAction(ACTION_A2DP_SINK_CONNECTION_STATE_CHANGED);
         filter.addAction(ACTION_A2DP_SINK_PLAYING_STATE_CHANGED);
         filter.addAction(ACTION_HFP_CLIENT_CONNECTION_STATE_CHANGED);
+        filter.addAction(ACTION_HFP_CLIENT_AUDIO_STATE_CHANGED);
         filter.addAction(ACTION_HFP_CLIENT_CALL_CHANGED);
         filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         filter.addAction(BluetoothAdapter.ACTION_SCAN_MODE_CHANGED);
@@ -304,9 +345,7 @@ public final class HeadphoneBridgeService extends Service {
         filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
         registerReceiver(btReceiver, filter);
         receiverRegistered = true;
-        ensureConnectableScanMode(true);
-        bindProxiesIfNeeded();
-        connectBrowserIfNeeded();
+        gateScanModeUntilSdpReady();
     }
 
     @Override
@@ -316,9 +355,7 @@ public final class HeadphoneBridgeService extends Service {
             return START_NOT_STICKY;
         }
         activeInstance = this;
-        ensureConnectableScanMode(false);
-        bindProxiesIfNeeded();
-        connectBrowserIfNeeded();
+        gateScanModeUntilSdpReady();
         return START_STICKY;
     }
 
@@ -327,6 +364,8 @@ public final class HeadphoneBridgeService extends Service {
         if (activeInstance == this) {
             activeInstance = null;
         }
+        waitingForSdpRecords = false;
+        mainHandler.removeCallbacks(sdpReadinessPoll);
         if (receiverRegistered) {
             try {
                 unregisterReceiver(btReceiver);
@@ -342,6 +381,65 @@ public final class HeadphoneBridgeService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    /**
+     * AdapterService broadcasts STATE_ON before child ProfileServices (A2dpSinkService and
+     * HeadsetClientService) finish registering 0x110B and 0x111E in Fluoride's sdp_db.
+     * Hold SCAN_MODE_NONE during that brief window so a paired phone cannot page-connect and
+     * cache an incomplete SDP record list missing Phone calls or Media audio.
+     */
+    private void gateScanModeUntilSdpReady() {
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null || adapter.getState() != BluetoothAdapter.STATE_ON) return;
+        bindProxiesIfNeeded();
+        if (areHeadsetSdpRecordsReady(adapter)) {
+            waitingForSdpRecords = false;
+            mainHandler.removeCallbacks(sdpReadinessPoll);
+            ensureConnectableScanMode(true);
+            connectBrowserIfNeeded();
+            return;
+        }
+        waitingForSdpRecords = true;
+        sdpWaitDeadlineElapsedMs = SystemClock.elapsedRealtime() + SDP_READY_TIMEOUT_MS;
+        if (adapter.getScanMode() != BluetoothAdapter.SCAN_MODE_NONE
+                && adapter.getScanMode() != BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE) {
+            invokeSetScanMode(adapter, BluetoothAdapter.SCAN_MODE_NONE, 0);
+        }
+        mainHandler.removeCallbacks(sdpReadinessPoll);
+        mainHandler.postDelayed(sdpReadinessPoll, SDP_READY_POLL_MS);
+    }
+
+    private boolean areHeadsetSdpRecordsReady(BluetoothAdapter adapter) {
+        boolean needSink = isA2dpSinkServiceAvailable();
+        boolean needHfp = isHfpClientServiceAvailable();
+        if (!needSink && !needHfp) return true;
+        try {
+            Method getUuids = BluetoothAdapter.class.getMethod("getUuids");
+            ParcelUuid[] uuids = (ParcelUuid[]) getUuids.invoke(adapter);
+            if (uuids == null) return false;
+            boolean hasSink = !needSink;
+            boolean hasHfp = !needHfp;
+            for (ParcelUuid u : uuids) {
+                if (UUID_AUDIO_SINK.equals(u)) hasSink = true;
+                if (UUID_HFP_HF.equals(u)) hasHfp = true;
+            }
+            return hasSink && hasHfp;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private void ensureSpeakerRouteForCall() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null && !am.isSpeakerphoneOn()) {
+                am.setSpeakerphoneOn(true);
+                Log.i(TAG, "Routed HFP voice call audio to Glass temple speaker");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureSpeakerRouteForCall failed: " + t.getMessage());
+        }
     }
 
     private void startMinimalForegroundNotification() {
@@ -483,6 +581,7 @@ public final class HeadphoneBridgeService extends Service {
             String number = extractCallNumber(callObj);
             Log.i(TAG, "AG_CALL_CHANGED state=" + state + " number=" + number + " dev=" + dev.getAddress());
             if (state != CALL_STATE_TERMINATED) {
+                ensureSpeakerRouteForCall();
                 if (state == CALL_STATE_ACTIVE && activeCallStartElapsedMs == 0L) {
                     activeCallStartElapsedMs = SystemClock.elapsedRealtime();
                 } else if (state != CALL_STATE_ACTIVE && state != CALL_STATE_HELD) {
@@ -514,6 +613,7 @@ public final class HeadphoneBridgeService extends Service {
                     if (c == null) continue;
                     int st = extractCallState(c);
                     if (st != CALL_STATE_TERMINATED) {
+                        ensureSpeakerRouteForCall();
                         if (st == CALL_STATE_ACTIVE && activeCallStartElapsedMs == 0L) {
                             activeCallStartElapsedMs = SystemClock.elapsedRealtime();
                         }
@@ -538,6 +638,7 @@ public final class HeadphoneBridgeService extends Service {
         CallSnapshot snap = currentCall;
         if (proxy == null || snap == null) return false;
         try {
+            ensureSpeakerRouteForCall();
             Method m = proxy.getClass().getMethod("acceptCall", BluetoothDevice.class, int.class);
             return Boolean.TRUE.equals(m.invoke(proxy, snap.device, CALL_ACCEPT_NONE));
         } catch (Throwable t) {
@@ -638,6 +739,7 @@ public final class HeadphoneBridgeService extends Service {
     }
 
     private void ensureConnectableScanMode(boolean force) {
+        if (waitingForSdpRecords) return;
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null) return;
         try {
@@ -649,6 +751,7 @@ public final class HeadphoneBridgeService extends Service {
             Log.i(TAG, "Enforced SCAN_MODE_CONNECTABLE (prev=" + mode + ", force=" + force + ") -> " + ok);
             if (!ok) {
                 mainHandler.postDelayed(() -> {
+                    if (waitingForSdpRecords) return;
                     BluetoothAdapter retry = BluetoothAdapter.getDefaultAdapter();
                     if (retry != null && retry.getState() == BluetoothAdapter.STATE_ON
                             && retry.getScanMode() != BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE) {

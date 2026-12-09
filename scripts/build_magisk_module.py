@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Builds `dist/glass_ee2_a2dp_sink_magisk.zip` (v2.0: Calls + Media Audio + Deep-Suspend Fix)
+Builds `dist/glass_ee2_a2dp_sink_magisk.zip` (v2.1: Persistent Calls + Media Audio, Speaker HFP Routing & Deep-Suspend Fix)
 for Google Glass Enterprise Edition 2 (`OPM1.221111.001` / Android 8.1 Oreo) without
 redistributing proprietary binaries in Git.
 
 Usage:
-  1. Connect Glass EE2 via USB with ADB enabled (or pass `--input` / `--qti-input`):
+  1. Connect Glass EE2 via USB with ADB enabled (or pass `--input` / `--qti-input` / `--audio-policy-input`):
        python3 scripts/build_magisk_module.py
   2. Push & install `dist/glass_ee2_a2dp_sink_magisk.zip` in Magisk Manager -> Modules -> Install from storage
      (or let GlassMate's OTA updater stage & hot-apply it automatically).
@@ -14,6 +14,7 @@ Usage:
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -177,14 +178,6 @@ PATCHES = [
 # Exact patch for Glass EE2 OPM1.221111.001 /vendor/lib64/hw/android.hardware.bluetooth@1.0-impl-qti.so:
 # PatchDLManager::GetTlvFile (va 0x17b3c, file off 0x16b3c):
 #   b 0x17b78 (0f 00 00 14) -> b 0x17b64 (0a 00 00 14)
-# When `persist.service.bdroid.sibs=true` (`IbsHandler::IsEnabled() == true`):
-#   - Keeps WCN3990 NVM Tag 0x11 bit 7 = 1 (UART Software In-Band Sleep 0xFE/0xFD/0xFC) so
-#     host `IbsHandler` calls `ClockOperation(USERIAL_OP_CLK_OFF, 0x5442)` after 1s idle,
-#     releasing the `898000.qcom,qup_uart` kernel wakelock and letting Snapdragon XR1 enter
-#     full `PM_SUSPEND_MEM` deep suspend (~2%/hr idle battery instead of 7.2%/hr).
-#   - Branches to `0x17b64` (`cmp w8, #0x1b`) to clear ONLY WCN3990 NVM Tag 0x1B bit 0
-#     (38.4 MHz CXO deep-power-collapse), preventing WCN3990 from missing 625ns 3.2 Mbps `0xFD`
-#     wake bytes (`WakeRetransTimeout` SoC lockups).
 QTI_PATCHES = [
     (
         "PatchDLManager::GetTlvFile clear Tag 0x1B bit 0 while keeping Tag 0x11 SIBS active (0x16b3c)",
@@ -239,11 +232,40 @@ def try_pull_qti_so(adb_bin: str, serial: str | None) -> bytes | None:
     return None
 
 
+def try_pull_audio_policy_xml(adb_bin: str, serial: str | None) -> bytes | None:
+    base = [adb_bin] + (["-s", serial] if serial else [])
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "audio_policy_configuration.xml"
+        res = subprocess.run(
+            base + ["pull", "/vendor/etc/audio/audio_policy_configuration.xml", str(dest)],
+            capture_output=True,
+        )
+        if res.returncode == 0 and dest.is_file() and dest.stat().st_size > 1_000:
+            return dest.read_bytes()
+    return None
+
+
+def patch_audio_policy_xml(raw: bytes) -> bytes:
+    """
+    Removes `<item>Earpiece</item>` from `<attachedDevices>` in Qualcomm SDM710's
+    `/vendor/etc/audio/audio_policy_configuration.xml` (matching Google's own change in
+    `/vendor/etc/audio_policy_configuration.xml`) so STREAM_VOICE_CALL and STREAM_BLUETOOTH_SCO
+    route to Glass EE2's temple Speaker instead of unpopulated WCD9340 EAR pins.
+    """
+    text = raw.decode("utf-8")
+    patched, count = re.subn(r"^[ \t]*<item>Earpiece</item>[ \t]*\r?\n", "", text, flags=re.MULTILINE)
+    if count > 0:
+        print("  [patched] /vendor/etc/audio/audio_policy_configuration.xml: removed <item>Earpiece</item>")
+    else:
+        print("  [already applied] /vendor/etc/audio/audio_policy_configuration.xml: <item>Earpiece</item> absent")
+    return patched.encode("utf-8")
+
+
 def apply_patch_table(raw: bytes, label: str, table: list, expected_out_sha: str, valid_in_shas: tuple[str, ...]) -> bytes:
     in_sha = hashlib.sha256(raw).hexdigest()
     print(f"Input {label}: {len(raw)} bytes (sha256={in_sha})")
     if in_sha == expected_out_sha:
-        print(f"Input {label} is already patched for v2.0 OPM1.221111.001 — keeping as-is.")
+        print(f"Input {label} is already patched for v2.1 OPM1.221111.001 — keeping as-is.")
         return raw
 
     buf = bytearray(raw)
@@ -294,7 +316,12 @@ def patch_qti_bt_hal_so(raw: bytes) -> bytes:
     )
 
 
-def build_zip(patched_bt_so: bytes, patched_qti_so: bytes | None, out_zip: Path) -> None:
+def build_zip(
+    patched_bt_so: bytes,
+    patched_qti_so: bytes | None,
+    patched_audio_policy_xml: bytes | None,
+    out_zip: Path,
+) -> None:
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp) / "module"
@@ -307,6 +334,11 @@ def build_zip(patched_bt_so: bytes, patched_qti_so: bytes | None, out_zip: Path)
             qti_dest = stage / "system" / "vendor" / "lib64" / "hw" / "android.hardware.bluetooth@1.0-impl-qti.so"
             qti_dest.parent.mkdir(parents=True, exist_ok=True)
             qti_dest.write_bytes(patched_qti_so)
+
+        if patched_audio_policy_xml is not None:
+            ap_dest = stage / "system" / "vendor" / "etc" / "audio" / "audio_policy_configuration.xml"
+            ap_dest.parent.mkdir(parents=True, exist_ok=True)
+            ap_dest.write_bytes(patched_audio_policy_xml)
 
         with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(stage):
@@ -327,6 +359,11 @@ def main() -> None:
         "--qti-input",
         type=Path,
         help="Path to EE2 /vendor/lib64/hw/android.hardware.bluetooth@1.0-impl-qti.so",
+    )
+    parser.add_argument(
+        "--audio-policy-input",
+        type=Path,
+        help="Path to EE2 /vendor/etc/audio/audio_policy_configuration.xml",
     )
     parser.add_argument("--serial", "-s", help="Optional ADB device serial")
     parser.add_argument("--output", "-o", type=Path, default=DEFAULT_OUT, help="Output Magisk zip path")
@@ -354,14 +391,32 @@ def main() -> None:
         if adb_bin is not None:
             raw_qti = try_pull_qti_so(adb_bin, args.serial)
 
+    raw_audio_policy = None
+    if args.audio_policy_input:
+        raw_audio_policy = args.audio_policy_input.read_bytes()
+    else:
+        if adb_bin is None:
+            try:
+                adb_bin = find_adb()
+            except RuntimeError:
+                adb_bin = None
+        if adb_bin is not None:
+            raw_audio_policy = try_pull_audio_policy_xml(adb_bin, args.serial)
+
     patched_bt = patch_bluetooth_so(raw_bt)
     patched_qti = patch_qti_bt_hal_so(raw_qti) if raw_qti is not None else None
     if patched_qti is None:
         print(
             "Warning: android.hardware.bluetooth@1.0-impl-qti.so was not provided via --qti-input "
-            "or root ADB; customize.sh/post-fs-data.sh will patch it on-device during Magisk install."
+            "or root ADB; customize.sh will patch it on-device during Magisk install."
         )
-    build_zip(patched_bt, patched_qti, args.output)
+    patched_audio_policy = patch_audio_policy_xml(raw_audio_policy) if raw_audio_policy is not None else None
+    if patched_audio_policy is None:
+        print(
+            "Note: /vendor/etc/audio/audio_policy_configuration.xml was not provided via --audio-policy-input "
+            "or ADB; customize.sh will patch it on-device during Magisk install."
+        )
+    build_zip(patched_bt, patched_qti, patched_audio_policy, args.output)
 
 
 if __name__ == "__main__":

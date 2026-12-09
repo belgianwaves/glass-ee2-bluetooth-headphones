@@ -8,13 +8,13 @@ This repository unlocks both the dormant Fluoride / Tavil ADSP **HFP 1.6 WBS Han
 
 ---
 
-## Why Stock Glass EE2 Cannot Act as a Hands-Free Headset / Headphones (The 6 Hidden Gates)
+## Why Stock Glass EE2 Cannot Act as a Hands-Free Headset / Headphones (The 8 Hidden Gates)
 
-Enabling reliable `HFP Hands-Free Client` (`Phone calls`) + `A2DP Sink` (`Media audio`) with low idle battery drain on Glass EE2 (`OPM1.221111.001`) requires clearing six separate gates across Java, SELinux properties, ARM64 Fluoride native code, link power/role policy, Qualcomm WCN3990 UART sleep, and Android AudioFocus:
+Enabling reliable `HFP Hands-Free Client` (`Phone calls`) + `A2DP Sink` (`Media audio`) with persistent phone profile toggles, temple-speaker call audio, and low idle battery drain on Glass EE2 (`OPM1.221111.001`) requires clearing eight separate gates across Java, SELinux properties, ARM64 Fluoride native code, link power/role policy, SDP startup ordering, Qualcomm audio policy XML, Qualcomm WCN3990 UART sleep, and Android AudioFocus:
 
-1. **AOSP RRO Resource Gate (`Bluetooth.apk`):**
-   `profile_supported_hfpclient`, `profile_supported_a2dp_sink`, and `profile_supported_avrcp_controller` default to `false`, and `.hfpclient.HeadsetClientService` / `.a2dpsink.A2dpSinkService` are disabled in the manifest.
-   - **Fix:** Static RRO overlay (`GlassA2dpSinkOverlay.apk`, priority `99`) + `pm enable` on `HeadsetClientService`, `A2dpSinkService`, `A2dpMediaBrowserService`, and `AvrcpControllerService` (while disabling `A2dpService` Source, `HeadsetService` AG, and Telecom-only `HfpClientConnectionService`).
+1. **AOSP RRO Resource & Profile Hygiene Gate (`Bluetooth.apk` + `BluetoothExt.apk`):**
+   `profile_supported_hfpclient`, `profile_supported_a2dp_sink`, and `profile_supported_avrcp_controller` default to `false`, while phone-side server profiles (`enable_phone_policy`, `profile_supported_pbap` `0x112F`, `profile_supported_opp` `0x1105`, `profile_supported_hid`, `profile_supported_hdp`, and `org.codeaurora.bluetooth` OBEX FTP `0x1106` / DUN `0x1103`) default to `true` — polluting SDP as a phone/file-server and mutating Class of Device with `SERVICE_OBJECT_TRANSFER` (`0x100000`).
+   - **Fix (`v2.1`):** Static RRO overlay (`GlassA2dpSinkOverlay.apk`, priority `99`) enables `HeadsetClientService`, `A2dpSinkService`, `A2dpMediaBrowserService`, and `AvrcpControllerService` while disabling `PhonePolicy`, `A2dpService` Source, `HeadsetService` AG, `HfpClientConnectionService`, `PBAP`, `OPP`, `HID`, `HDP`, and `org.codeaurora.bluetooth` (applied while Bluetooth is cleanly stopped so `com.android.bluetooth` is never `SIGKILL`ed mid-connection).
 
 2. **Qualcomm's `Config.addAudioProfiles()` Property Gate (`Bluetooth.vdex`):**
    In addition to AOSP's XML booleans, Qualcomm's `com.android.bluetooth.btservice.Config` checks `persist.service.bt.hfp.client`, `persist.service.bt.a2dp.sink`, and `persist.service.bt.avrcp.controller`.
@@ -37,7 +37,15 @@ Enabling reliable `HFP Hands-Free Client` (`Phone calls`) + `A2DP Sink` (`Media 
 6. **Qualcomm `WCN3990` (`cherokee`) UART Sleep vs Snapdragon XR1 Deep Suspend (`/vendor/lib64/hw/android.hardware.bluetooth@1.0-impl-qti.so`):**
    - Disabling `persist.service.bdroid.sibs=false` (`v1.8`) prevented `WCN3990` `WakeRetransTimeout` lockups, **but** stopped host `IbsHandler` from issuing `ClockOperation(USERIAL_OP_CLK_OFF, 0x5442)` on `/dev/ttyHS0`, leaving kernel wakelock `898000.qcom,qup_uart` permanently held (`~7.2 %/hr` screen-off drain instead of `~2.0 %/hr`).
    - Why `WCN3990` locked up in `v1.7`: when `IbsHandler::IsEnabled()` is `true`, `PatchDLManager::GetTlvFile()` leaves **both** NVM Tag `0x11` bit 7 (UART Software In-Band Sleep `0xFE`/`0xFD`/`0xFC`) **and** NVM Tag `0x1B` bit 0 (`38.4 MHz` CXO deep-power-collapse) enabled; without a dedicated `BT_WAKE` GPIO, `WCN3990` in CXO shutdown periodically misses `625 ns` `0xFD` wake pulses at `3.2 Mbps`.
-   - **Fix (`v2.0`):** Keep `persist.service.bdroid.sibs=true` and patch 1 branch instruction in `PatchDLManager::GetTlvFile()` (`0x16B3C`: `b 0x17b78` → `b 0x17b64`) so `Tag 0x11` bit 7 (UART SIBS + host `USERIAL_OP_CLK_OFF`) stays **enabled** — letting Snapdragon XR1 enter full `PM_SUSPEND_MEM` deep suspend (`~2 %/hr`) — while clearing **only** `Tag 0x1B` bit 0 so `WCN3990` always acknowledges `0xFD` immediately with zero lockups!
+   - **Fix (`v2.0`):** Keep `persist.service.bdroid.sibs=true` and patch 1 branch instruction in `PatchDLManager::GetTlvFile()` (`0x16B3C`: `b 0x17b78` → `b 0x17b64`) so `Tag 0x11` bit 7 (UART SIBS + host `USERIAL_OP_CLK_OFF`) stays **enabled** — letting Snapdragon XR1 enter full `PM_SUSPEND_MEM` deep suspend (`~1.6 %/hr` verified over 4h idle) — while clearing **only** `Tag 0x1B` bit 0 so `WCN3990` always acknowledges `0xFD` immediately with zero lockups!
+
+7. **Adapter `STATE_ON` SDP Race (`0x110B` / `0x111E` Disappearing on Paired Phones):**
+   - Android 8.1's `AdapterService` broadcasts `BluetoothAdapter.STATE_ON` *before* child `ProfileService`s (`A2dpSinkService` and `HeadsetClientService`) finish registering `0x110B` (`AudioSink`) and `0x111E` (`Handsfree`) in Fluoride's `sdp_db`. If an ACL connection opens during that ~0.5s window, Android phones run SDP discovery, cache an empty headset UUID list, and hide both **Phone calls** and **Media audio** toggles in Bluetooth Settings.
+   - **Fix (`v2.1`):** `HeadphoneBridgeService` (and `GlassMate`) holds `SCAN_MODE_NONE` (and defers outgoing RFCOMM bootstrap) on `STATE_ON` until `BluetoothAdapter.getUuids()` confirms both `0x110B` and `0x111E` are live in `sdp_db`, then enables `SCAN_MODE_CONNECTABLE`.
+
+8. **Qualcomm SDM710 `Earpiece` Audio Policy Routing Bug (`/vendor/etc/audio/audio_policy_configuration.xml`):**
+   - Google removed `<item>Earpiece</item>` from `/vendor/etc/audio_policy_configuration.xml`, **but** Qualcomm's `audioserver` loads `/vendor/etc/audio/audio_policy_configuration.xml` first, where `<item>Earpiece</item>` was left in `<attachedDevices>` — routing `STREAM_VOICE_CALL` and `STREAM_BLUETOOTH_SCO` to unpopulated WCD9340 `EAR` pins instead of Glass EE2's temple `Speaker`.
+   - **Fix (`v2.1`):** Systemlessly strips `<item>Earpiece</item>` from `/vendor/etc/audio/audio_policy_configuration.xml` (and enforces `AudioManager.setSpeakerphoneOn(true)` on HFP SCO audio connect) so voice calls always play clearly through the Glass temple speaker.
 
 ---
 

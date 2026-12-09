@@ -1,7 +1,8 @@
-# Never commit patched OEM/Qualcomm system binaries to public Git
+# Never commit patched OEM/Qualcomm system binaries or vendor configs to public Git
 dist/glass_ee2_a2dp_sink_magisk.zip
 magisk-template/system/lib64/
 magisk-template/system/vendor/lib64/
+magisk-template/system/vendor/etc/
 *.idsig
 build/
 __pycache__/

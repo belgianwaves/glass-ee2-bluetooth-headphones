@@ -1,8 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <bool name="config_bluetooth_pan_enable_autoconnect">false</bool>
+    <bool name="enable_phone_policy">false</bool>
+    <bool name="headset_client_initial_audio_route_allowed">true</bool>
+    <bool name="hfp_client_connection_service_enabled">false</bool>
     <bool name="profile_supported_a2dp">false</bool>
     <bool name="profile_supported_a2dp_sink">true</bool>
     <bool name="profile_supported_avrcp_controller">true</bool>
-    <bool name="profile_supported_hs_hfp">false</bool>
+    <bool name="profile_supported_gatt">true</bool>
+    <bool name="profile_supported_hdp">false</bool>
     <bool name="profile_supported_hfpclient">true</bool>
+    <bool name="profile_supported_hid">false</bool>
+    <bool name="profile_supported_hidd">false</bool>
+    <bool name="profile_supported_hs_hfp">false</bool>
+    <bool name="profile_supported_map">false</bool>
+    <bool name="profile_supported_mapmce">false</bool>
+    <bool name="profile_supported_opp">false</bool>
+    <bool name="profile_supported_pan">true</bool>
+    <bool name="profile_supported_pbap">false</bool>
+    <bool name="profile_supported_pbapclient">false</bool>
+    <bool name="profile_supported_sap">false</bool>
 </resources>
