@@ -8,9 +8,9 @@ This repository unlocks both the dormant Fluoride / Tavil ADSP **HFP 1.6 WBS Han
 
 ---
 
-## Why Stock Glass EE2 Cannot Act as a Hands-Free Headset / Headphones (The 8 Hidden Gates)
+## Why Stock Glass EE2 Cannot Act as a Hands-Free Headset / Headphones (The 9 Hidden Gates)
 
-Enabling reliable `HFP Hands-Free Client` (`Phone calls`) + `A2DP Sink` (`Media audio`) with persistent phone profile toggles, temple-speaker call audio, and low idle battery drain on Glass EE2 (`OPM1.221111.001`) requires clearing eight separate gates across Java, SELinux properties, ARM64 Fluoride native code, link power/role policy, SDP startup ordering, Qualcomm audio policy XML, Qualcomm WCN3990 UART sleep, and Android AudioFocus:
+Enabling reliable `HFP Hands-Free Client` (`Phone calls`) + `A2DP Sink` (`Media audio`) with persistent phone profile toggles, temple-speaker call audio, and low idle battery drain on Glass EE2 (`OPM1.221111.001`) requires clearing nine separate gates across Java, SELinux properties, ARM64 Fluoride native code, link power/role policy, SDP startup ordering, Qualcomm audio policy XML, Qualcomm WCN3990 UART sleep, AVRCP timer suppression, and Android AudioFocus:
 
 1. **AOSP RRO Resource & Profile Hygiene Gate (`Bluetooth.apk` + `BluetoothExt.apk`):**
    `profile_supported_hfpclient`, `profile_supported_a2dp_sink`, and `profile_supported_avrcp_controller` default to `false`, while phone-side server profiles (`enable_phone_policy`, `profile_supported_pbap` `0x112F`, `profile_supported_opp` `0x1105`, `profile_supported_hid`, `profile_supported_hdp`, and `org.codeaurora.bluetooth` OBEX FTP `0x1106` / DUN `0x1103`) default to `true` — polluting SDP as a phone/file-server and mutating Class of Device with `SERVICE_OBJECT_TRANSFER` (`0x100000`).
@@ -46,6 +46,10 @@ Enabling reliable `HFP Hands-Free Client` (`Phone calls`) + `A2DP Sink` (`Media 
 8. **Qualcomm SDM710 `Earpiece` Audio Policy Routing Bug (`/vendor/etc/audio/audio_policy_configuration.xml`):**
    - Google removed `<item>Earpiece</item>` from `/vendor/etc/audio_policy_configuration.xml`, **but** Qualcomm's `audioserver` loads `/vendor/etc/audio/audio_policy_configuration.xml` first, where `<item>Earpiece</item>` was left in `<attachedDevices>` — routing `STREAM_VOICE_CALL` and `STREAM_BLUETOOTH_SCO` to unpopulated WCD9340 `EAR` pins instead of Glass EE2's temple `Speaker`.
    - **Fix (`v2.1`):** Systemlessly strips `<item>Earpiece</item>` from `/vendor/etc/audio/audio_policy_configuration.xml` (and enforces `AudioManager.setSpeakerphoneOn(true)` on HFP SCO audio connect) so voice calls always play clearly through the Glass temple speaker.
+
+9. **Android 8.1 AVRCP Controller 2-Second `rc_play_status_timer` Deep-Suspend Killer (`bluetooth.default.so` `btif_rc.cc`):**
+   - Whenever a paired phone holds a media session (even silent at `pos 0`), Android 8.1's `AvrcpControllerService` (`btif_rc.cc`) arms `p_dev->rc_play_status_timer` (`BTIF_RC_PLAY_STATUS_TIMER = 2000 ms`) to poll `AVRC_PDU_GET_PLAY_STATUS` every 2.0 seconds for car head-unit progress bars. Each 2-second poll wakes `898000.qcom,qup_uart` via SIBS and holds `hal_bluetooth_lock` for `~1.16s`, leaving only `~0.83s` idle between polls and aborting 100% of Snapdragon XR1 `PM_SUSPEND_MEM` deep-suspend attempts (`~11 %/hr` idle drain instead of `~1.8 %/hr`).
+   - **Fix (`v2.3`):** `scripts/build_magisk_module.py` skips `p_dev->rc_play_status_timer` creation/scheduling in `btif_rc.cc` while preserving push-based AVRCP event notifications (`AVRC_EVT_PLAY_STATUS_CHANGE`, `AVRC_EVT_TRACK_CHANGE`), AVRCP transport controls, `A2dpMediaBrowserService` audio-focus unmuting, A2DP Sink playback, and HFP Hands-Free calls.
 
 ---
 
@@ -103,9 +107,12 @@ On Glass EE2:
 | `0x14B508` | `0x15C508` | `BTM_WriteEIR` | `BTM_TRACE_API` log block (`48` bytes) | `ldr w8, [bta_hf_client_cb.scb.sdp_handle]` EIR + scan-enable gate | Suppress premature `0x0c52` EIR & `0x0c1a` Scan-Enable until `0x111E` HFP SDP record is live |
 | `0x179070` | `0x18A070` | `btsnd_hcic_write_scan_enable` | `F3 0F 1E F8` (`str x19, [sp, #-0x20]!`) | `2C 49 FF 17` (`b 0x15c520`) | Route `HCI_Write_Scan_Enable` through HFP SDP readiness gate |
 | `0x035730` | `0x046730` | `bta_dm_eir_update_uuid` | `APPL_TRACE_DEBUG` block (`56` bytes) | Post-`0x111E` `HCI_Write_Scan_Enable` restore (`56` bytes) | Open Page/Inquiry Scan immediately after atomic `[0x110B + 0x111E]` EIR is written |
+| `0x0CC714` | `0x0DD714` | `btif_rc` (`handle_notification_response`) | `E1 01 00 54` (`b.ne 0xdd750`) | `0F 00 00 14` (`b 0xdd750`) | Skip 2s `p_dev->rc_play_status_timer` polling on `PLAY_STATUS_CHANGE` so XR1 enters `PM_SUSPEND_MEM` |
+| `0x0CC7F0` | `0x0DD7F0` | `btif_rc` (`handle_get_play_status_response`) | `8E CE 03 94` (`bl alarm_is_scheduled`) | `0D 00 00 14` (`b 0xdd824`) | Skip 2s `p_dev->rc_play_status_timer` polling on `GET_PLAY_STATUS` response |
+| `0x0D00C4` | `0x0E10C4` | `btif_rc_play_status_timeout_handler` | `56 C0 03 14` (`b alarm_set_on_mloop`) | `C0 03 5F D6` (`ret`) | Never re-arm `p_dev->rc_play_status_timer` |
 
 - **Stock `bluetooth.default.so` SHA-256:** `e1258d8466403ff8235160e57498e340fac4ae0e693927a23a3b78bc67b13f7f`
-- **Patched `bluetooth.default.so` SHA-256 (`v2.2`):** `7f2755ee76d0987939a6cbe5f034137ff9b2f70c3c178c4c4b2023c4a06e2622`
+- **Patched `bluetooth.default.so` SHA-256 (`v2.3`):** `bbd8ca7b4c2ae837e091afe77ff143f9f7e43f84b7ba29c39fb6798580722f89`
 
 ### 2. `/vendor/lib64/hw/android.hardware.bluetooth@1.0-impl-qti.so` (`201,136` bytes)
 

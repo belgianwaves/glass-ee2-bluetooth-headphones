@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Builds `dist/glass_ee2_a2dp_sink_magisk.zip` (v2.2: Native HCI EIR/Scan-Enable SDP Gate, PAN Removal, WCN3990 Coex & Auto-Reconnect)
+Builds `dist/glass_ee2_a2dp_sink_magisk.zip` (v2.3: Disable 2s AVRCP rc_play_status_timer Polling for Deep Suspend, Native HCI EIR/Scan-Enable SDP Gate, PAN Removal & Auto-Reconnect)
 for Google Glass Enterprise Edition 2 (`OPM1.221111.001` / Android 8.1 Oreo) without
 redistributing proprietary binaries in Git.
 
@@ -31,7 +31,8 @@ LEGACY_V14_SHA256_OPM1_221111_001 = "609f4b7f545982258da909544a84cdc874c1cfb6c68
 LEGACY_V15_SHA256_OPM1_221111_001 = "5850da7f0cf331ffafd34da98f87e2194c8e75aa06a49e241ab662e49ee2488b"
 LEGACY_V18_SHA256_OPM1_221111_001 = "e14bdcca3dfe3a033e6a6673b231481c3809b012f0b0c0deb474f9692e4fcd71"
 LEGACY_V21_SHA256_OPM1_221111_001 = "94307cbab891ab6fba184a85028348118d07a1748f6da0de758e5b6eb0bdd224"
-PATCHED_SHA256_OPM1_221111_001 = "7f2755ee76d0987939a6cbe5f034137ff9b2f70c3c178c4c4b2023c4a06e2622"
+LEGACY_V22_SHA256_OPM1_221111_001 = "7f2755ee76d0987939a6cbe5f034137ff9b2f70c3c178c4c4b2023c4a06e2622"
+PATCHED_SHA256_OPM1_221111_001 = "bbd8ca7b4c2ae837e091afe77ff143f9f7e43f84b7ba29c39fb6798580722f89"
 
 QTI_STOCK_SHA256_OPM1_221111_001 = "d2add86ae5ec8ea33f0e28b5f0206c62704a1c5ea076be192995482dc04a4bb2"
 QTI_PATCHED_SHA256_OPM1_221111_001 = "cf849695d79b501c4822d2605aa9e70f56fea92b50cbc0c7193604b988db2013"
@@ -236,6 +237,24 @@ PATCHES = [
             0xD503201F,
         ),
     ),
+    (
+        "btif_rc handle_notification_response disable 2s rc_play_status_timer polling (0xcc714)",
+        0xCC714,
+        (struct.pack("<I", 0x540001E1),),
+        struct.pack("<I", 0x1400000F),
+    ),
+    (
+        "btif_rc handle_get_play_status_response disable 2s rc_play_status_timer polling (0xcc7f0)",
+        0xCC7F0,
+        (struct.pack("<I", 0x9403CE8E),),
+        struct.pack("<I", 0x1400000D),
+    ),
+    (
+        "btif_rc_play_status_timeout_handler never re-arm rc_play_status_timer (0xd00c4)",
+        0xD00C4,
+        (struct.pack("<I", 0x1403C056),),
+        struct.pack("<I", 0xD65F03C0),
+    ),
 ]
 
 # Exact patch for Glass EE2 OPM1.221111.001 /vendor/lib64/hw/android.hardware.bluetooth@1.0-impl-qti.so:
@@ -328,7 +347,7 @@ def apply_patch_table(raw: bytes, label: str, table: list, expected_out_sha: str
     in_sha = hashlib.sha256(raw).hexdigest()
     print(f"Input {label}: {len(raw)} bytes (sha256={in_sha})")
     if expected_out_sha and in_sha == expected_out_sha:
-        print(f"Input {label} is already patched for v2.2 OPM1.221111.001 — keeping as-is.")
+        print(f"Input {label} is already patched for v2.3 OPM1.221111.001 — keeping as-is.")
         return raw
 
     buf = bytearray(raw)
@@ -366,6 +385,7 @@ def patch_bluetooth_so(raw: bytes) -> bytes:
             LEGACY_V15_SHA256_OPM1_221111_001,
             LEGACY_V18_SHA256_OPM1_221111_001,
             LEGACY_V21_SHA256_OPM1_221111_001,
+            LEGACY_V22_SHA256_OPM1_221111_001,
         ),
     )
 
